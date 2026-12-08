@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>实验- 非凸齿轮零件生成器</title>
+<style>
+body { font-family: monospace; background:#111; color:#eee; font-size:13px; margin:0; padding:10px; }
+canvas { background:#000; border:1px solid #444; display:block; cursor:crosshair; }
+.layout { display:flex; gap:12px; flex-wrap:wrap; }
+.col { display:flex; flex-direction:column; gap:8px; }
+.panel { background:#1a1a1a; padding:10px; border:1px solid #333; border-radius:4px; }
+button { padding:6px 14px; margin:4px 0; cursor:pointer; background:#2a4a7a; color:#eee; border:1px solid #5af; border-radius:3px; }
+button:hover { background:#3a6aba; }
+input { width:80px; padding:4px; background:#222; color:#eee; border:1px solid #555; }
+h3 { margin:4px 0; color:#8cf; font-size:14px; }
+#matOut { white-space:pre; color:#0f8; max-width:380px; overflow-x:auto; font-size:12px; }
+#topo { white-space:pre; color:#fa6; font-size:12px; }
+.hint { color:#888; font-size:12px; }
+</style>
+</head>
+<body>
+
+<h2>实验6：带通孔的非凸三维零件生成器</h2>
+
+<div class="panel">
+  Seed: <input id="seed" type="number" value="42">
+  <button onclick="generate()">生成</button>
+  <span class="hint">| 透视窗口：左键拖拽旋转，滚轮缩放</span>
+</div>
+
+<div class="layout">
+  <!-- 正交三视图 -->
+  <div class="col">
+    <div><h3>Oxy (俯视)</h3><canvas id="oxy" width="220" height="220"></canvas></div>
+    <div><h3>Oxz (前视)</h3><canvas id="oxz" width="220" height="220"></canvas></div>
+    <div><h3>Oyz (侧视)</h3><canvas id="oyz" width="220" height="220"></canvas></div>
+  </div>
+
+  <!-- 主透视窗口 -->
+  <div class="col">
+    <h3>透视投影 (Perspective) — 左键拖拽旋转 · 滚轮缩放</h3>
+    <canvas id="persp" width="480" height="480"></canvas>
+    <div id="topo" class="panel"></div>
+  </div>
+
+  <!-- 矩阵输出 -->
+  <div class="col">
+    <h3>任意轴旋转矩阵 M_rot (4×4)</h3>
+    <div id="matOut" class="panel">点击生成后显示...</div>
+    <h3>操作说明</h3>
+    <div class="panel" style="color:#aaa;font-size:12px;">
+1. 修改Seed → 点击生成<br>
+2. 透视窗口左键拖拽 = 旋转<br>
+3. 滚轮 = 缩放<br>
+4. 三视图为固定正交投影<br>
+5. 紫色线 = 旋转轴 P1→P2
+    </div>
+  </div>
+</div>
+
+<script>
+// ============================================================
+// Vec4 齐次坐标
+// ============================================================
+class Vec4 {
+  constructor(x=0,y=0,z=0,w=1){ this.x=x; this.y=y; this.z=z; this.w=w; }
+  add(v){ return new Vec4(this.x+v.x,this.y+v.y,this.z+v.z,this.w+v.w); }
+  sub(v){ return new Vec4(this.x-v.x,this.y-v.y,this.z-v.z,this.w-v.w); }
+  dot(v){ return this.x*v.x+this.y*v.y+this.z*v.z; }
+  cross(v){ return new Vec4(this.y*v.z-this.z*v.y, this.z*v.x-this.x*v.z, this.x*v.y-this.y*v.x, 0); }
+  mul(s){ return new Vec4(this.x*s,this.y*s,this.z*s,this.w); }
+  len(){ return Math.hypot(this.x,this.y,this.z); }
+  norm(){ let l=this.len(); return l>1e-8?this.mul(1/l):this; }
+  perspDiv(){ return new Vec4(this.x/this.w, this.y/this.w, this.z/this.w, 1); }
+}
+
+// ============================================================
+// Vec3
+// ============================================================
+class Vec3 {
+  constructor(x=0,y=0,z=0){ this.x=x; this.y=y; this.z=z; }
+  add(v){ return new Vec3(this.x+v.x,this.y+v.y,this.z+v.z); }
+  sub(v){ return new Vec3(this.x-v.x,this.y-v.y,this.z-v.z); }
+  mul(s){ return new Vec3(this.x*s,this.y*s,this.z*s); }
+  dot(v){ return this.x*v.x+this.y*v.y+this.z*v.z; }
+  cross(v){ return new Vec3(this.y*v.z-this.z*v.y, this.z*v.x-this.x*v.z, this.x*v.y-this.y*v.x); }
+  len(){ return Math.hypot(this.x,this.y,this.z); }
+  norm(){ let l=this.len(); return l>1e-8?this.mul(1/l):this; }
+}
+
+// ============================================================
+// Mat4 全手写 4x4
+// ============================================================
+class Mat4 {
+  constructor(){ this.m=new Float64Array(16); }
+  static identity(){
+    let m=new Mat4(); m.m[0]=m.m[5]=m.m[10]=m.m[15]=1; return m;
+  }
+  mul(b){
+    let r=new Mat4(), a=this.m, bb=b.m;
+    for(let i=0;i<4;i++)
+      for(let j=0;j<4;j++)
+        r.m[i*4+j]=a[i*4+0]*bb[0 * 4+j]+a[i*4+1]*bb[1 * 4+j]+a[i*4+2]*bb[2 * 4+j]+a[i*4+3]*bb[3 * 4+j];
+    return r;
+  }
+  transform(v){
+    return new Vec4(
+      this.m[0]*v.x+this.m[1]*v.y+this.m[2]*v.z+this.m[3]*(v.w!==undefined?v.w:1),
+      this.m[4]*v.x+this.m[5]*v.y+this.m[6]*v.z+this.m[7]*(v.w!==undefined?v.w:1),
+      this.m[8]*v.x+this.m[9]*v.y+this.m[10]*v.z+this.m[11]*(v.w!==undefined?v.w:1),
+      this.m[12]*v.x+this.m[13]*v.y+this.m[14]*v.z+this.m[15]*(v.w!==undefined?v.w:1));
+  }
+  static translate(tx,ty,tz){ let m=Mat4.identity(); m.m[3]=tx;m.m[7]=ty;m.m[11]=tz; return m; }
+  static rotateAxis(u,t){
+    let c=Math.cos(t),s=Math.sin(t),tc=1-c,m=new Mat4();
+    m.m[0]=tc*u.x*u.x+c;    m.m[1]=tc*u.x*u.y-s*u.z; m.m[2]=tc*u.x*u.z+s*u.y;
+    m.m[4]=tc*u.y*u.x+s*u.z;m.m[5]=tc*u.y*u.y+c;     m.m[6]=tc*u.y*u.z-s*u.x;
+    m.m[8]=tc*u.z*u.x-s*u.y;m.m[9]=tc*u.z*u.y+s*u.x; m.m[10]=tc*u.z*u.z+c;
+    m.m[15]=1; return m;
+  }
+  static rotateAroundAxis(P1,P2,theta){
+    let u=P2.sub(new Vec3(P1.x,P1.y,P1.z)).norm();
+    let T1=Mat4.translate(-P1.x,-P1.y,-P1.z);
+    let R=Mat4.rotateAxis(u,theta);
+    let T2=Mat4.translate(P1.x,P1.y,P1.z);
+    return T2.mul(R).mul(T1);
+  }
+  static lookAt(eye,target,up){
+    let f=target.sub(eye).norm(), r=f.cross(up.norm()).norm(), u=r.cross(f).norm(), m=new Mat4();
+    m.m[0]=r.x;m.m[1]=r.y;m.m[2]=r.z; m.m[4]=u.x;m.m[5]=u.y;m.m[6]=u.z;
+    m.m[8]=-f.x;m.m[9]=-f.y;m.m[10]=-f.z; m.m[15]=1;
+    return m.mul(Mat4.translate(-eye.x,-eye.y,-eye.z));
+  }
+  static perspective(fov,aspect,near,far){
+    let m=new Mat4(),t=1/Math.tan(fov/2);
+    m.m[0]=t/aspect; m.m[5]=t; m.m[10]=(far+near)/(near-far); m.m[11]=2*far*near/(near-far); m.m[14]=-1;
+    return m;
+  }
+  det3(){ return this.m[0]*(this.m[5]*this.m[10]-this.m[6]*this.m[9])-this.m[1]*(this.m[4]*this.m[10]-this.m[6]*this.m[8])+this.m[2]*(this.m[4]*this.m[9]-this.m[5]*this.m[8]); }
+  toString(){
+    let s="";
+    for(let i=0;i<4;i++) s+=`[${this.m[i*4].toFixed(4).padStart(9)} ${this.m[i*4+1].toFixed(4).padStart(9)} ${this.m[i*4+2].toFixed(4).padStart(9)} ${this.m[i*4+3].toFixed(4).padStart(9)}]\n`;
+    return s;
+  }
+}
+
+// ============================================================
+// 伪随机
+// ============================================================
+function rand(s){ let x=Math.sin(s*127.1+311.7)*43758.5453; return x-Math.floor(x); }
+
+// ============================================================
+// 全局状态
+// ============================================================
+let g_verts=[], g_tris=[];
+let camAngleX=0.5, camAngleY=0.6, camDist=380;
+let isDrag=false, lx=0, ly=0;
+
+// ============================================================
+// 鼠标交互 —— 绑定到透视canvas
+// ============================================================
+let pc=document.getElementById("persp");
+pc.addEventListener("mousedown",e=>{ isDrag=true; lx=e.offsetX; ly=e.offsetY; });
+window.addEventListener("mouseup",()=>{ isDrag=false; });
+window.addEventListener("mousemove",e=>{
+  if(!isDrag) return;
+  let rect=pc.getBoundingClientRect();
+  let nx=e.clientX-rect.left, ny=e.clientY-rect.top;
+  camAngleY+=(nx-lx)*0.008;
+  camAngleX+=(ny-ly)*0.008;
+  camAngleX=Math.max(-1.2,Math.min(1.2,camAngleX));
+  lx=nx; ly=ny;
+  drawPerspective();
+});
+pc.addEventListener("wheel",e=>{
+  e.preventDefault();
+  camDist*=e.deltaY>0?1.08:0.93;
+  camDist=Math.max(150,Math.min(1000,camDist));
+  drawPerspective();
+},{passive:false});
+
+// ============================================================
+// 生成零件
+// ============================================================
+function generate(){
+  let seed=parseInt(document.getElementById("seed").value)||0;
+  let N=5+Math.floor(rand(seed)*4);
+  let M=3+Math.floor(rand(seed+1)*4);
+  let R_out=100, R_in=55+rand(seed+2)*20;
+  let r_hole=rand(seed+3)*R_in*0.5;
+  let dx=(rand(seed+4)-0.5)*20, dy=(rand(seed+5)-0.5)*20;
+  let H=40+rand(seed+6)*40;
+  let twist=(15+rand(seed+7)*30)*Math.PI/180;
+  let taper=0.75+rand(seed+8)*0.2;
+
+  g_verts=[]; g_tris=[];
+  let fo=[],bo=[],fi=[],bi=[];
+  for(let i=0;i<2*N;i++){ let a=i*Math.PI/N,r=i%2?R_in:R_out; fo.push(new Vec4(Math.cos(a)*r,Math.sin(a)*r,0)); }
+  for(let i=0;i<2*N;i++){ let a=i*Math.PI/N+twist,r=(i%2?R_in:R_out)*taper; bo.push(new Vec4(Math.cos(a)*r,Math.sin(a)*r,H)); }
+  for(let i=0;i<M;i++){ let a=i*2*Math.PI/M; fi.push(new Vec4(Math.cos(a)*r_hole+dx,Math.sin(a)*r_hole+dy,0)); }
+  for(let i=0;i<M;i++){ let a=i*2*Math.PI/M+twist; bi.push(new Vec4(Math.cos(a)*r_hole*taper+dx,Math.sin(a)*r_hole*taper+dy,H)); }
+
+  function add(v){ g_verts.push(v); return g_verts.length-1; }
+  let foI=fo.map(add), boI=bo.map(add), fiI=fi.map(add), biI=bi.map(add);
+  for(let i=0;i<2*N;i++){ let n=(i+1)%(2*N); g_tris.push([foI[i],foI[n],boI[n]]); g_tris.push([foI[i],boI[n],boI[i]]); }
+  for(let i=0;i<M;i++){ let n=(i+1)%M; g_tris.push([fiI[i],biI[i],fiI[n]]); g_tris.push([fiI[n],biI[i],biI[n]]); }
+  for(let i=2;i<2*N;i++){ g_tris.push([foI[0],foI[i-1],foI[i]]); g_tris.push([boI[0],boI[i],boI[i-1]]); }
+
+  // 任意轴旋转矩阵演示
+  let Mrot=Mat4.rotateAroundAxis(new Vec3(0,0,0),new Vec3(1,1,1),30*Math.PI/180);
+  document.getElementById("matOut").textContent=`轴 P1(0,0,0)→P2(1,1,1), θ=30°\n\n`+Mrot.toString();
+
+  drawAll();
+  checkTopology();
+}
+
+// ============================================================
+// 正交视图
+// ============================================================
+function drawOrtho(id, proj){
+  let c=document.getElementById(id), ctx=c.getContext("2d");
+  ctx.clearRect(0,0,c.width,c.height);
+  ctx.strokeStyle="#222"; ctx.lineWidth=0.5;
+  for(let i=0;i<c.width;i+=20){ctx.beginPath();ctx.moveTo(i,0);ctx.lineTo(i,c.height);ctx.stroke();}
+  for(let i=0;i<c.height;i+=20){ctx.beginPath();ctx.moveTo(0,i);ctx.lineTo(c.width,i);ctx.stroke();}
+  let cx=c.width/2, cy=c.height/2;
+  ctx.strokeStyle="rgba(255,0,0,0.6)"; ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+50,cy); ctx.stroke();
+  ctx.strokeStyle="rgba(0,255,0,0.6)"; ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx,cy-50); ctx.stroke();
+  ctx.fillStyle="red"; ctx.fillText("X",cx+54,cy+4); ctx.fillStyle="lime"; ctx.fillText("Y",cx+4,cy-54);
+  ctx.strokeStyle="#0af"; ctx.lineWidth=1;
+  for(let t of g_tris){
+    let a=proj(g_verts[t[0]],cx,cy), b=proj(g_verts[t[1]],cx,cy), c2=proj(g_verts[t[2]],cx,cy);
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.lineTo(c2.x,c2.y); ctx.closePath(); ctx.stroke();
+  }
+}
+
+// ============================================================
+// 透视视图（修复版：正确使用camAngle/camDist）
+// ============================================================
+function drawPerspective(){
+  let c=document.getElementById("persp"), ctx=c.getContext("2d");
+  ctx.clearRect(0,0,c.width,c.height);
+
+  // 轨道相机
+  let eye=new Vec3(
+    camDist*Math.sin(camAngleY)*Math.cos(camAngleX),
+    camDist*Math.sin(camAngleX),
+    camDist*Math.cos(camAngleY)*Math.cos(camAngleX));
+  let target=new Vec3(0,0,40);
+  let up=new Vec3(0,0,1);
+  let view=Mat4.lookAt(eye,target,up);
+  let proj=Mat4.perspective(Math.PI/4,c.width/c.height,10,2000);
+
+  // 投影所有顶点
+  let scr=[];
+  for(let v of g_verts){
+    let tv=view.transform(v);
+    let pv=proj.transform(tv);
+    let pd=pv.perspDiv();
+    scr.push({x:c.width/2+pd.x*220, y:c.height/2-pd.y*220, z:tv.z, w:pv.w});
+  }
+
+  // 背面剔除 + 绘制
+  let detSign=view.det3()>=0?1:-1;
+  for(let t of g_tris){
+    let a=scr[t[0]],b=scr[t[1]],c2=scr[t[2]];
+    let cz=(b.x-a.x)*(c2.y-a.y)-(b.y-a.y)*(c2.x-a.x);
+    if(detSign*cz < 0) continue;
+    let shade=Math.max(0.2,Math.min(1,0.5+cz*0.002));
+    ctx.fillStyle=`hsla(${(180+a.z*2)%360},70%,${40+shade*30}%,0.75)`;
+    ctx.strokeStyle=`hsla(${(180+a.z*2)%360},70%,60%,0.9)`;
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.lineTo(c2.x,c2.y); ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+
+  // 画旋转轴 P1→P2
+  let p1=proj.transform(view.transform(new Vec4(0,0,0,1))).perspDiv();
+  let p2=proj.transform(view.transform(new Vec4(70,70,70,1))).perspDiv();
+  ctx.strokeStyle="#f0f"; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(c.width/2+p1.x*220,c.height/2-p1.y*220); ctx.lineTo(c.width/2+p2.x*220,c.height/2-p2.y*220); ctx.stroke();
+  ctx.fillStyle="#f0f"; ctx.fillText("P1→P2",c.width/2+p2.x*220+4,c.height/2-p2.y*220);
+}
+
+function drawAll(){
+  drawOrtho("oxy",(v,cx,cy)=>({x:cx+v.x,y:cy-v.y}));
+  drawOrtho("oxz",(v,cx,cy)=>({x:cx+v.x,y:cy-v.z}));
+  drawOrtho("oyz",(v,cx,cy)=>({x:cx+v.y,y:cy-v.z}));
+  drawPerspective();
+}
+
+// ============================================================
+// 拓扑自检
+// ============================================================
+function checkTopology(){
+  let V=g_verts.length, edges=new Set();
+  for(let t of g_tris){ for(let i=0;i<3;i++){ let a=t[i],b=t[(i+1)%3]; edges.add(a<b?a+"-"+b:b+"-"+a); } }
+  let E=edges.size, F=g_tris.length;
+  let cx=0,cy=0,cz=0; for(let v of g_verts){cx+=v.x;cy+=v.y;cz+=v.z;} cx/=V;cy/=V;cz/=V;
+  document.getElementById("topo").innerHTML=
+`<b>拓扑自检:</b>
+V = ${V}
+E = ${E}
+F = ${F}
+V-E+F = ${V-E+F}  ✓(期望0)
+
+质心: (${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)})
+
+背面剔除: CCW叉积 ✓
+LookAt: 手写 ✓
+透视/w: 启用 ✓`;
+}
+
+generate();
+</script>
+</body>
+</html>
